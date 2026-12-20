@@ -828,6 +828,8 @@ export class Hero implements CombatTarget {
     this.shieldHp = this.maxShield;
     this.shieldBrokenTimer = 0;
     this.shieldActive = false;
+    this.cameraShakeTimer = 0;
+    this.cameraShakeIntensity = 1.0;
   }
 
   public heal(amount: number): number {
@@ -1068,6 +1070,103 @@ export class Hero implements CombatTarget {
       this.velocity.y = this.jumpSpeed;
       this.grounded = false;
     }
+    this.velocity.y -= this.gravity * dt;
+
+    const result = world.moveCharacter(
+      this.position,
+      this.velocity,
+      dt,
+      this.radius,
+      this.height,
+      this.grounded
+    );
+    this.position = result.position;
+    this.velocity = result.velocity;
+    this.grounded = result.grounded;
+    this.onHighGround = result.onHighGround;
+
+    if (this.stunTimer <= 0 && this.freezeTimer <= 0) {
+      this.facingYaw = cmd.aimYaw;
+    }
+  }
+
+  /**
+   * 客端每幀獨立倒數視覺回饋計時器（修正非房主死亡復活後 cameraShakeTimer 永遠不歸零導致畫面持續抖動的 Bug！）
+   */
+  public tickLocalVisualTimers(dt: number): void {
+    this.cameraShakeTimer = Math.max(0, this.cameraShakeTimer - dt);
+    if (this.cameraShakeTimer <= 0) {
+      this.cameraShakeIntensity = 1.0;
+    }
+    this.hitFlashTimer = Math.max(0, this.hitFlashTimer - dt);
+    this.shieldHitFlash = Math.max(0, this.shieldHitFlash - dt * 6.5);
+    this.ultBannerTimer = Math.max(0, this.ultBannerTimer - dt);
+    this.ultActiveAuraTimer = Math.max(0, this.ultActiveAuraTimer - dt);
+  }
+
+  /**
+   * 客端本地移動預測（Client-Side Movement Prediction）
+   * 讓非房主在按下 WASD 與跳躍時 0ms 立即反應（與房主完全相同手感），不需等封包繞行雲端兩圈才動！
+   */
+  public predictGuestMovement(
+    cmd: UnitCommand,
+    world: CollisionWorld,
+    dt: number
+  ): void {
+    const forwardX = -Math.sin(cmd.aimYaw);
+    const forwardZ = -Math.cos(cmd.aimYaw);
+    const rightX = Math.cos(cmd.aimYaw);
+    const rightZ = -Math.sin(cmd.aimYaw);
+
+    let desiredVx = 0;
+    let desiredVz = 0;
+
+    if (this.stunTimer > 0 || this.freezeTimer > 0 || this.deadeyeTimer > 0) {
+      desiredVx = 0;
+      desiredVz = 0;
+    } else {
+      let speedMult = this.slowTimer > 0 ? Math.min(this.slowFactor, 0.72) : 1.0;
+      if (this.shieldActive) speedMult *= 0.65;
+      if (this.isAimingAds) speedMult *= 0.68;
+      if (this.titanSlamChargeTimer > 0) speedMult *= 0.35;
+      if (this.stealthTimer > 0) speedMult *= 1.45;
+      if (this.voltOrbTimer > 0) speedMult *= 1.95;
+      if (this.frostfangUltTimer > 0) speedMult *= 1.3;
+      if (this.speedBuffTimer > 0 || this.musicBuffTimer > 0) speedMult *= 1.28;
+      if (cmd.moveForward < 0) {
+        const backRatio = Math.min(1, -cmd.moveForward);
+        speedMult *= 1 - 0.22 * backRatio;
+      }
+
+      const effectiveSpeed = this.config.moveSpeed * speedMult;
+      desiredVx = (forwardX * cmd.moveForward + rightX * cmd.moveRight) * effectiveSpeed;
+      desiredVz = (forwardZ * cmd.moveForward + rightZ * cmd.moveRight) * effectiveSpeed;
+    }
+
+    const accel = this.grounded ? this.groundAccel : this.airAccel;
+    const maxDeltaV = accel * dt;
+    const dvx = desiredVx - this.velocity.x;
+    const dvz = desiredVz - this.velocity.z;
+    const dvLen = Math.hypot(dvx, dvz);
+    if (dvLen <= maxDeltaV) {
+      this.velocity.x = desiredVx;
+      this.velocity.z = desiredVz;
+    } else if (dvLen > 1e-6) {
+      this.velocity.x += (dvx / dvLen) * maxDeltaV;
+      this.velocity.z += (dvz / dvLen) * maxDeltaV;
+    }
+
+    if (
+      cmd.jump &&
+      this.grounded &&
+      this.stunTimer <= 0 &&
+      this.freezeTimer <= 0 &&
+      this.deadeyeTimer <= 0
+    ) {
+      this.velocity.y = this.jumpSpeed;
+      this.grounded = false;
+    }
+
     this.velocity.y -= this.gravity * dt;
 
     const result = world.moveCharacter(

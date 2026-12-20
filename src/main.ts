@@ -1,4 +1,5 @@
 import './style.css';
+import * as THREE from 'three';
 import { ArenaRenderer } from './engine/ArenaRenderer';
 import { AudioManager } from './engine/AudioManager';
 import { FirstPersonCamera } from './engine/FirstPersonCamera';
@@ -47,6 +48,34 @@ function bootstrap(): void {
   const sceneManager = new SceneManager(renderer.webgl);
   const fpsCamera = new FirstPersonCamera(window.innerWidth / window.innerHeight);
   fpsCamera.viewmodel.setEnvironmentTexture(sceneManager.getEnvironmentTexture());
+
+  // 顯卡 WebGL Context Restored 自動重建所有場景貼圖、PMREM 天空反射與陰影，杜絕白閃後世界變全黑！
+  const refreshSceneAfterContextRestore = (root: THREE.Object3D): void => {
+    root.traverse((obj) => {
+      if (!(obj instanceof THREE.Mesh)) return;
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      for (const mat of mats) {
+        if (!mat) continue;
+        const m = mat as unknown as Record<string, unknown>;
+        for (const key of ['map', 'bumpMap', 'normalMap', 'roughnessMap', 'metalnessMap', 'emissiveMap', 'alphaMap']) {
+          const tex = m[key];
+          if (tex instanceof THREE.Texture) {
+            tex.needsUpdate = true;
+          }
+        }
+        mat.needsUpdate = true;
+      }
+    });
+  };
+  renderer.onContextRestored(() => {
+    sceneManager.handleContextRestored(renderer.webgl);
+    fpsCamera.viewmodel.setEnvironmentTexture(sceneManager.getEnvironmentTexture());
+    refreshSceneAfterContextRestore(sceneManager.scene);
+    refreshSceneAfterContextRestore(fpsCamera.viewmodel.scene);
+    if (appScreen === 'playing') {
+      hud.showSystemNotice('已自動從顯卡重置中恢復 3D 場景光影與材質！');
+    }
+  });
   const audio = new AudioManager();
   audio.setMasterVolume(activeSettings.masterVolume);
   const music = new MusicManager(audio);
@@ -83,6 +112,7 @@ function bootstrap(): void {
   const remoteInputs = new Map<string, { cmd: UnitCommand; aimRay: AimRay }>();
   let snapshotSendAccum = 0;
   let cmdSendAccum = 0;
+  let lastSentGuestCmdSig = '';
   let hostPendingKillEvents: KillFeedEvent[] = [];
   let hostPendingFeedback: NetFeedbackEvent[] = [];
   let guestHitMarkerTimer = 0;
@@ -375,7 +405,10 @@ function bootstrap(): void {
       if (!state || !arenaRenderer || state.config.isHost) return;
       // 修正：在 applyNetworkSnapshot 寫入 state.winner 之前先記錄 hadWinner，確保敗方／客端 100% 彈出結算面板！
       const hadWinner = state.winner !== null;
-      state.applyNetworkSnapshot(snapshot, arenaRenderer, vfx);
+      const room = mp.getRoom();
+      const hostHeroSnap = room ? snapshot.heroes.find((h) => h.id === room.hostId) : undefined;
+      const estimatedLagMs = (mp.getPingMs() ?? 100) + (hostHeroSnap?.pingMs ?? 60);
+      state.applyNetworkSnapshot(snapshot, arenaRenderer, vfx, estimatedLagMs);
 
       // 連線客端同步聽見周圍戰場所有敵我的環境戰鬥音效（槍聲、揮砍、雷電與爆炸！）
       for (const ve of snapshot.vfxEvents ?? []) {
@@ -786,14 +819,18 @@ function bootstrap(): void {
         state.player.pingMs = mp.getPingMs();
       }
 
-      // 偵測本地玩家剛剛死亡（不論單機、房主或客端！）：播放震撼死亡音效＋啟動 1.6 秒死亡衝擊期
+      // 偵測本地玩家剛剛死亡／復活（不論單機、房主或客端！）：復活時立刻清空殘餘鏡頭震動
       if (wasLocalPlayerAlive && !state.player.alive) {
         wasLocalPlayerAlive = false;
         spectateManualMode = false;
+        state.player.cameraShakeTimer = 0;
+        state.player.cameraShakeIntensity = 1.0;
         audio.playPlayerDeath();
       } else if (!wasLocalPlayerAlive && state.player.alive) {
         wasLocalPlayerAlive = true;
         spectateManualMode = false;
+        state.player.cameraShakeTimer = 0;
+        state.player.cameraShakeIntensity = 1.0;
       }
 
       // 多人模式不停表（即使按下 ESC 看投票，戰場仍即時運作）；單機模式按 ESC 則暫停
@@ -824,10 +861,14 @@ function bootstrap(): void {
         prevSpectateSwitchInput = false;
       }
 
-      // === 分支 A：多人客端（Guest）— 30Hz 送出操作指令給房主，等待快照同步 ===
+      // === 分支 A：多人客端（Guest）— 本地 60FPS 移動預測＋震動倒數＋按鍵變化 0ms 立即送出 ===
       if (!isHostOrSolo) {
-        state.player.facingYaw = activeLocalCmd.aimYaw;
-        if (!state.player.alive) {
+        state.player.tickLocalVisualTimers(fixedDt);
+        if (state.player.alive) {
+          state.player.predictGuestMovement(activeLocalCmd, state.collisionWorld, fixedDt);
+          state.recordGuestLocalPos(performance.now());
+        } else {
+          state.player.facingYaw = activeLocalCmd.aimYaw;
           state.player.deathElapsed += fixedDt;
         }
         // 客端開火／揮砍本地即時音效回饋
@@ -844,9 +885,12 @@ function bootstrap(): void {
         prevGuestRecoil = state.player.recoilAnim;
         prevGuestSwing = state.player.swingAnim;
 
+        const cmdSig = `${activeLocalCmd.moveForward.toFixed(1)},${activeLocalCmd.moveRight.toFixed(1)},${activeLocalCmd.jump ? 1 : 0},${activeLocalCmd.primary ? 1 : 0},${activeLocalCmd.secondary ? 1 : 0},${activeLocalCmd.skillQ ? 1 : 0},${activeLocalCmd.skillE ? 1 : 0},${activeLocalCmd.reload ? 1 : 0}`;
+        const inputChanged = cmdSig !== lastSentGuestCmdSig;
         cmdSendAccum += fixedDt;
-        if (cmdSendAccum >= 1 / 30) {
+        if (inputChanged || cmdSendAccum >= 1 / 30) {
           cmdSendAccum = 0;
+          lastSentGuestCmdSig = cmdSig;
           mp.sendClientCmd(activeLocalCmd, fpsCamera.getAimRay());
         }
         return;

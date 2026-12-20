@@ -70,8 +70,9 @@ export class GameState {
   public payloadBannerText = '';
   public payloadBannerTimer = 0;
 
-  // 客端插值目標表、飛行中投射物、石牆同步、影刃 8 秒影分身，以及晨光連續 60FPS 治療牽線群組
+  // 客端插值目標表、本地預測歷史緩衝、飛行中投射物、石牆同步、影刃 8 秒影分身與晨光牽線群組
   private readonly guestTargetPos = new Map<string, { pos: Vec3; yaw: number }>();
+  private readonly guestLocalHistory: Array<{ t: number; pos: Vec3 }> = [];
   public readonly guestProjectileGroup = new THREE.Group();
   public readonly guestWallGroup = new THREE.Group();
   public readonly guestWalls: DestructibleWall[] = [];
@@ -650,12 +651,39 @@ export class GameState {
   }
 
   /**
+   * 客端每步記錄本地預測座標（保留近 2 秒歷史，供收到房主快照時精準比對校正、零橡皮筋拉扯！）
+   */
+  public recordGuestLocalPos(nowMs: number): void {
+    this.guestLocalHistory.push({
+      t: nowMs,
+      pos: { x: this.player.position.x, y: this.player.position.y, z: this.player.position.z },
+    });
+    const cutoff = nowMs - 2000;
+    while (this.guestLocalHistory.length > 2 && this.guestLocalHistory[0].t < cutoff) {
+      this.guestLocalHistory.shift();
+    }
+  }
+
+  private getGuestHistoricalPos(targetMs: number): Vec3 {
+    if (this.guestLocalHistory.length === 0) {
+      return this.player.position;
+    }
+    for (let i = this.guestLocalHistory.length - 1; i >= 0; i--) {
+      if (this.guestLocalHistory[i].t <= targetMs) {
+        return this.guestLocalHistory[i].pos;
+      }
+    }
+    return this.guestLocalHistory[0].pos;
+  }
+
+  /**
    * 客端（Guest）套用房主廣播的權威世界快照，同步 3D 狀態、防禦塔倒塌、子彈彈道與能量球！
    */
   public applyNetworkSnapshot(
     snap: NetWorldSnapshot,
     arenaRenderer: ArenaRenderer,
-    vfx: VfxManager
+    vfx: VfxManager,
+    estimatedLagMs = 160
   ): void {
     this.matchTime = snap.matchTime;
     this.lane.waveTimer = snap.waveTimer;
@@ -710,13 +738,48 @@ export class GameState {
       const prevHp = hero.hp;
       const prevLevel = hero.level;
 
-      this.guestTargetPos.set(hero.id, { pos: hs.pos, yaw: hs.yaw });
-      const jumpDist = Math.hypot(hero.position.x - hs.pos.x, hero.position.z - hs.pos.z);
-      if (jumpDist > 8 || (!wasAlive && hs.alive)) {
-        hero.position = { ...hs.pos };
-      }
-      hero.velocity = { ...hs.vel };
-      if (hero.id !== this.player.id) {
+      if (hero.id === this.player.id) {
+        // 本地客端玩家採「本地即時預測 + 歷史時間點平滑校正」，徹底消除 1 秒移動延遲！
+        if (!hs.alive || (!wasAlive && hs.alive)) {
+          hero.position = { ...hs.pos };
+          hero.velocity = { x: 0, y: 0, z: 0 };
+          hero.cameraShakeTimer = 0;
+          hero.cameraShakeIntensity = 1.0;
+          this.guestLocalHistory.length = 0;
+        } else {
+          const lagClamped = Math.max(40, Math.min(450, estimatedLagMs));
+          const histPos = this.getGuestHistoricalPos(performance.now() - lagClamped);
+          const dx = hs.pos.x - histPos.x;
+          const dy = hs.pos.y - histPos.y;
+          const dz = hs.pos.z - histPos.z;
+          const err = Math.hypot(dx, dy, dz);
+          const hardControl = hs.stunTimer > 0 || hs.freezeTimer > 0 || hs.deadeyeTimer > 0;
+
+          if (err > 7.5) {
+            // 遠距離瞬移（影分身回溯 / 回合重置 / 霜牙瞬移）直接對齊
+            hero.position = { ...hs.pos };
+            hero.velocity = { ...hs.vel };
+            this.guestLocalHistory.length = 0;
+          } else if (hardControl) {
+            // 暈眩／冰凍／開大定身時平滑拉齊房主位置
+            hero.position.x += (hs.pos.x - hero.position.x) * 0.4;
+            hero.position.y += (hs.pos.y - hero.position.y) * 0.4;
+            hero.position.z += (hs.pos.z - hero.position.z) * 0.4;
+          } else if (err > 0.75) {
+            // 僅在歷史誤差超過寬容值（例如被擊退／石牆阻擋）時輕微修正，手感絲滑不拉扯！
+            const pull = err > 3.2 ? 0.35 : 0.16;
+            hero.position.x += dx * pull;
+            hero.position.y += dy * pull;
+            hero.position.z += dz * pull;
+          }
+        }
+      } else {
+        this.guestTargetPos.set(hero.id, { pos: hs.pos, yaw: hs.yaw });
+        const jumpDist = Math.hypot(hero.position.x - hs.pos.x, hero.position.z - hs.pos.z);
+        if (jumpDist > 8 || (!wasAlive && hs.alive)) {
+          hero.position = { ...hs.pos };
+        }
+        hero.velocity = { ...hs.vel };
         hero.facingYaw = hs.yaw;
       }
 
@@ -780,7 +843,7 @@ export class GameState {
       hero.deathElapsed = hs.deathElapsed;
       hero.pingMs = hs.pingMs;
 
-      if (hero.id === this.player.id && hs.hp < prevHp) {
+      if (hero.id === this.player.id && hs.alive && hs.hp < prevHp) {
         hero.triggerDamageShake(prevHp - hs.hp);
         if (hs.damageSource) {
           hero.recordDamageFrom(hs.damageSource);
@@ -892,6 +955,8 @@ export class GameState {
   public interpolateGuestVisuals(dt: number): void {
     const blend = 1 - Math.exp(-16 * dt);
     for (const h of this.allHeroes) {
+      // 本地存活客端由 predictGuestMovement 60FPS 即時驅動，絕不與快照插值打架！
+      if (h.id === this.player.id && h.alive) continue;
       const goal = this.guestTargetPos.get(h.id);
       if (!goal) continue;
       h.position.x += (goal.pos.x - h.position.x) * blend;

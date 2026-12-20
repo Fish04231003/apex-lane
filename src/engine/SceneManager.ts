@@ -32,7 +32,7 @@ export class SceneManager {
     this.dirLight = new THREE.DirectionalLight(0xfff3d6, 1.85);
     this.dirLight.position.set(62, 96, 48);
     this.dirLight.castShadow = true;
-    this.dirLight.shadow.mapSize.set(2048, 2048);
+    this.dirLight.shadow.mapSize.set(1024, 1024);
     this.dirLight.shadow.camera.near = 10;
     this.dirLight.shadow.camera.far = 340;
     this.dirLight.shadow.camera.left = -125;
@@ -58,6 +58,32 @@ export class SceneManager {
 
   public getEnvironmentTexture(): THREE.Texture | null {
     return this.scene.environment;
+  }
+
+  /**
+   * 瀏覽器觸發 WebGL Context Restored 後自動重建天空盒、PMREM 環境光反射貼圖與主光陰影貼圖，徹底根治畫面變黑！
+   */
+  public handleContextRestored(webglRenderer: THREE.WebGLRenderer): void {
+    const modeToRestore = this.currentMode ?? 'push_3lane';
+    for (const entry of this.pmremCache.values()) {
+      entry.skyTex.dispose();
+      entry.envRT.dispose();
+    }
+    this.pmremCache.clear();
+    if (this.pmremGen) {
+      this.pmremGen.dispose();
+    }
+    this.pmremGen = new THREE.PMREMGenerator(webglRenderer);
+    this.pmremGen.compileEquirectangularShader();
+
+    if (this.dirLight.shadow.map) {
+      this.dirLight.shadow.map.dispose();
+      this.dirLight.shadow.map = null;
+    }
+    this.dirLight.shadow.needsUpdate = true;
+
+    this.currentMode = null;
+    this.applyModeAtmosphere(modeToRestore);
   }
 
   /**
