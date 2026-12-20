@@ -1,0 +1,13 @@
+# Dependencies (never upload to GitHub - cloud installs automatically)
+node_modules/
+
+# Build output (cloud builds automatically via npm run build)
+dist/
+
+# Logs & OS junk
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+.env
+.env.*
